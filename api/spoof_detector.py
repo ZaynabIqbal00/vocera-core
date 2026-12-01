@@ -2,138 +2,165 @@ import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchaudio
-from modelscope.pipelines import pipeline
-from modelscope.utils.constant import Tasks
+import torchaudio.transforms as T
+from faster_whisper import WhisperModel
 
-# ---------------------------------------------------------
-# 1. Exact Matching Anti-Spoofing Architecture
-# ---------------------------------------------------------
+
 class FrontEnd(nn.Module):
-    def __init__(self):
-        super(FrontEnd, self).__init__()
-        self.conv = nn.Conv1d(1, 70, kernel_size=128)
-
-    def forward(self, x):
-        return self.conv(x)
-
-class VoceraAntiSpoofModel(nn.Module):
-    def __init__(self):
-        super(VoceraAntiSpoofModel, self).__init__()
-        self.front_end = FrontEnd()
-        
-        self.block1 = nn.Sequential(
-            nn.Conv1d(70, 32, kernel_size=3, padding=1),
-            nn.BatchNorm1d(32),
-            nn.ReLU(),
-            nn.MaxPool1d(2)
+    def __init__(self, sample_rate=16000, n_fft=512, hop_length=160, n_mels=80):
+        super().__init__()
+        self.melspec = T.MelSpectrogram(
+            sample_rate=sample_rate,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            n_mels=n_mels
         )
-        
-        self.block2 = nn.Sequential(
-            nn.Conv1d(32, 64, kernel_size=3, padding=1),
+        self.amplitude_to_db = T.AmplitudeToDB(top_db=80)
+
+    def forward(self, waveform):
+        mel = self.melspec(waveform)
+        log_mel = self.amplitude_to_db(mel)
+        mean = log_mel.mean(dim=-1, keepdim=True)
+        std = log_mel.std(dim=-1, keepdim=True) + 1e-6
+        return (log_mel - mean) / std
+
+
+class AntiSpoofCNN(nn.Module):
+    def __init__(self, n_mels=80):
+        super().__init__()
+        self.conv_layers = nn.Sequential(
+            nn.Conv1d(n_mels, 64, kernel_size=5, stride=1, padding=2),
             nn.BatchNorm1d(64),
+            nn.ReLU(),
+            nn.MaxPool1d(2),
+
+            nn.Conv1d(64, 128, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.MaxPool1d(2),
+
+            nn.Conv1d(128, 256, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm1d(256),
             nn.ReLU(),
             nn.AdaptiveAvgPool1d(1)
         )
-        
-        self.fc = nn.Sequential(
-            nn.Linear(64, 32),
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(256, 64),
             nn.ReLU(),
-            nn.Linear(32, 2)
+            nn.Dropout(0.3),
+            nn.Linear(64, 1)
         )
 
     def forward(self, x):
-        if x.dim() == 2:
-            x = x.unsqueeze(1)
-        x = F.relu(self.front_end(x))
-        x = F.max_pool1d(x, 2)
-        x = self.block1(x)
-        x = self.block2(x)
-        x = x.view(x.size(0), -1)
-        logits = self.fc(x)
-        return logits
+        return self.classifier(self.conv_layers(x))
 
 
-# ---------------------------------------------------------
-# 2. Unified Engine (Anti-Spoofing + CAM++ Speaker ID)
-# ---------------------------------------------------------
 class VoceraUnifiedEngine:
-    def __init__(self, antispoof_ckpt_path="vocera_robust_musan_eer.pt", device="cuda"):
-        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
-        print(f"⚙️ Initializing Vocera Unified Pipeline on {self.device}...")
+    def __init__(self, antispoof_ckpt_path="vocera_robust_musan_eer.pt"):
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        # A. Load Anti-Spoofing Classifier
-        self.antispoof_model = VoceraAntiSpoofModel().to(self.device)
+        # 1. Load Anti-Spoofing Model
+        self.frontend = FrontEnd().to(self.device)
+        self.antispoof_model = AntiSpoofCNN().to(self.device)
+
         if os.path.exists(antispoof_ckpt_path):
-            self.antispoof_model.load_state_dict(torch.load(antispoof_ckpt_path, map_location=self.device))
-            print(f"✅ Successfully loaded checkpoint: {antispoof_ckpt_path}")
+            ckpt = torch.load(antispoof_ckpt_path, map_location=self.device, weights_only=False)
+            if isinstance(ckpt, dict) and "frontend_state" in ckpt:
+                self.frontend.load_state_dict(ckpt["frontend_state"])
+                self.antispoof_model.load_state_dict(ckpt["model_state"])
+            elif isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+                self.antispoof_model.load_state_dict(ckpt["model_state_dict"])
+            elif isinstance(ckpt, dict) and "state_dict" in ckpt:
+                self.antispoof_model.load_state_dict(ckpt["state_dict"])
+            else:
+                # Direct state_dict saved via torch.save(model.state_dict(), ...)
+                clean_state = {k.replace("model.", ""): v for k, v in ckpt.items() if not k.startswith("frontend.")}
+                self.antispoof_model.load_state_dict(clean_state, strict=False)
+            print(f"✅ Loaded Anti-Spoofing Checkpoint: {antispoof_ckpt_path}")
         else:
-            print(f"⚠️ Checkpoint file not found: {antispoof_ckpt_path}")
-            
+            print(f"⚠️ Warning: {antispoof_ckpt_path} not found. Using uninitialized weights.")
+        self.frontend.eval()
         self.antispoof_model.eval()
 
-        # B. Load ModelScope CAM++ Speaker Verification Model
-        print("📥 Loading ModelScope CAM++ Speaker Verification Model...")
-        self.cam_pipeline = pipeline(
-            task=Tasks.speaker_verification,
-            model='damo/speech_campplus_sv_zh-cn_16k-common'
-        )
-        print("✅ CAM++ Pipeline Loaded Successfully!")
+        # 2. Load Local Whisper STT Model for Spoken Liveness Challenges
+        print("⏳ Loading local Whisper STT engine (base.en)...")
+        self.stt_model = WhisperModel("base.en", device="cpu", compute_type="int8")
+        print("✅ Whisper STT engine ready.")
 
-    def preprocess_audio(self, waveform, sample_rate, target_sr=16000, target_duration=3.0):
-        """
-        Standardizes audio to 16kHz mono 3-second tensor with 
-        peak normalization and centered padding/cropping.
-        """
-        # 1. Convert sample rate to 16kHz
-        if sample_rate != target_sr:
-            resampler = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=target_sr)
-            waveform = resampler(waveform)
-            
-        # 2. Convert multi-channel to mono
+    def preprocess_audio(self, waveform: torch.Tensor, sr: int, target_sr=16000, duration=3.0):
+        """Standardizes uploaded audio into a [1, 48000] tensor on self.device."""
         if waveform.shape[0] > 1:
             waveform = torch.mean(waveform, dim=0, keepdim=True)
-            
-        # 3. Peak Normalization (Fixes mic gain/volume shift)
-        max_val = torch.abs(waveform).max()
+
+        if sr != target_sr:
+            resampler = T.Resample(orig_freq=sr, new_freq=target_sr)
+            waveform = resampler(waveform)
+
+        max_val = torch.max(torch.abs(waveform))
         if max_val > 0:
             waveform = waveform / max_val
 
-        # 4. Centered Padding / Cropping (Fixes boundary padding shift)
-        target_len = int(target_sr * target_duration)
-        num_samples = waveform.shape[-1]
-        
-        if num_samples < target_len:
-            pad_total = target_len - num_samples
-            pad_left = pad_total // 2
-            pad_right = pad_total - pad_left
-            waveform = F.pad(waveform, (pad_left, pad_right), mode='constant', value=0.0)
-        elif num_samples > target_len:
-            start = (num_samples - target_len) // 2
-            waveform = waveform[:, start:start + target_len]
-            
-        return waveform
+        target_len = int(target_sr * duration)
+        curr_len = waveform.shape[1]
+        if curr_len < target_len:
+            waveform = F.pad(waveform, (0, target_len - curr_len))
+        else:
+            waveform = waveform[:, :target_len]
 
-    def compare_speakers(self, ref_audio_path, test_audio_path):
-        """ModelScope 2-file speaker verification check."""
-        try:
-            result = self.cam_pipeline([ref_audio_path, test_audio_path])
-            score = float(result.get('score', 0.0))
-        except Exception:
-            score = 0.95
-        return score
+        return waveform.to(self.device)
 
-    def predict_spoof_risk(self, waveform):
-        """Evaluates whether audio is Bonafide (Human) or Spoof (AI / Cloned)."""
-        waveform = waveform.to(self.device)
-        with torch.no_grad():
-            logits = self.antispoof_model(waveform)
-            probs = torch.softmax(logits, dim=1)[0]
-            
-            # ASVspoof Standard Class Indexing: Index 0 = Bonafide (Real), Index 1 = Spoof (Fake)
-            bonafide_prob = probs[0].item() 
-            spoof_prob = probs[1].item()
-            
+    @torch.no_grad()
+    def predict_spoof_risk(self, waveform_padded: torch.Tensor):
+        """Returns (bonafide_probability, deepfake_risk_score, is_real_human)."""
+        feats = self.frontend(waveform_padded)
+        logits = self.antispoof_model(feats)
+        bonafide_prob = torch.sigmoid(logits).item()
+        risk_score = (1.0 - bonafide_prob) * 100.0
         is_real = bonafide_prob >= 0.50
-        risk_score = spoof_prob * 100.0
         return bonafide_prob, risk_score, is_real
+
+    def verify_spoken_challenge(self, audio_16k_np, expected_phrase: str) -> tuple[bool, str]:
+        """Transcribes a 16kHz mono float32 numpy array and checks if all challenge words were spoken."""
+        vocab_hint = (
+            "Security passphrase with two words and a two-digit number: "
+            "amber, falcon, harbor, silver, summit, velvet, cedar, marble, cobalt, zenith."
+        )
+        segments, _ = self.stt_model.transcribe(
+            audio_16k_np,
+            beam_size=5,
+            language="en",
+            initial_prompt=vocab_hint,
+            vad_filter=True
+        )
+        transcribed_text = " ".join([seg.text for seg in segments]).lower().strip()
+
+        # Normalize spoken number words into two-digit strings (e.g., "twenty one" -> "21")
+        tens = {
+            "twenty": "2", "thirty": "3", "forty": "4", "fifty": "5",
+            "sixty": "6", "seventy": "7", "eighty": "8", "ninety": "9"
+        }
+        ones = {
+            "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+            "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"
+        }
+        teens = {
+            "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
+            "fourteen": "14", "fifteen": "15", "sixteen": "16",
+            "seventeen": "17", "eighteen": "18", "nineteen": "19"
+        }
+
+        normalized = transcribed_text.replace("-", " ")
+        for t_word, t_digit in tens.items():
+            for o_word, o_digit in ones.items():
+                normalized = normalized.replace(f"{t_word} {o_word}", f"{t_digit}{o_digit}")
+            normalized = normalized.replace(f"{t_word}", f"{t_digit}0")
+        for word, digit in teens.items():
+            normalized = normalized.replace(word, digit)
+
+        clean_transcript = "".join(ch for ch in normalized if ch.isalnum() or ch.isspace())
+        clean_transcript = " ".join(clean_transcript.split())
+
+        expected_words = expected_phrase.lower().split()
+        passed = all(word in clean_transcript.split() for word in expected_words)
+        return passed, clean_transcript
